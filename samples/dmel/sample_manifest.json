@@ -155,6 +155,10 @@
       "real_rows": 165,
       "synthetic": false
     },
+    "eva_snp": {
+      "real_rows": 21210,
+      "synthetic": false
+    },
     "bgee": {
       "real_rows": 151014,
       "synthetic": false
@@ -220,6 +224,16 @@
     "rna_central_rfam": {
       "real_rows": 66,
       "synthetic": false
+    },
+    "jaspar_motif": {
+      "real_rows": 5,
+      "synthetic": false
+    },
+    "motif_diff": {
+      "real_rows": 0,
+      "synthetic": true,
+      "synthetic_rows": 3,
+      "synthetic_file": "samples/dmel/motif_diff/_mono_probNorm_average.diff"
     }
   }
 }

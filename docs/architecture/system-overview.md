@@ -13,7 +13,7 @@ Given a species (e.g., `hsa` for human), the pipeline:
 3. Passes every node and edge through a writer that serialises them to the chosen output format
 4. Writes a `graph_info.json` summary and per-source `data_source_schemas/` YAML files
 
-The result is a consistent, schema-validated knowledge graph that can be loaded into Neo4j, queried with MeTTa/OpenCog Hyperon, processed with Apache Parquet, or used directly as a NetworkX or KGX graph.
+The result is a consistent, schema-validated knowledge graph that can be loaded into Neo4j, queried with MeTTa/OpenCog Hyperon, processed with Apache Parquet, or exported as a NetworkX pickle or KGX-style CSV.
 
 ---
 
@@ -23,11 +23,11 @@ The result is a consistent, schema-validated knowledge graph that can be loaded 
 |---|---|---|
 | *Homo sapiens* (human) | `hsa` | Production-ready |
 | *Drosophila melanogaster* (fruit fly) | `dmel` | Production-ready |
-| *Mus musculus* (mouse) | `mmu` | In development — ontology adapters only |
-| *Caenorhabditis elegans* | `cel` | In development — ontology adapters only |
-| *Rattus norvegicus* (rat) | `rno` | In development — config declared, adapters missing |
+| *Mus musculus* (mouse) | `mmu` | In development — includes baseline types |
+| *Caenorhabditis elegans* | `cel` | In development — includes baseline types |
+| *Rattus norvegicus* (rat) | `rno` | In development — includes baseline types |
 
-Source: [`config/species_config.yaml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/config/species_config.yaml). Species `mmu` and `cel` have adapter and schema configs with ontology-only adapters. Species `rno` is declared but `config/rno/rno_adapters_config.yaml` and `config/rno/rno_schema_config.yaml` are missing — attempting to run `rno` raises `FileNotFoundError`.
+Source: [`config/species_config.yaml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/config/species_config.yaml). Species `mmu`, `cel` and `rno` have full and sample adapter configs and a schema config. They include the baseline types: gene, transcript, exon, non_coding_rna, protein, pathway, reaction, small_molecule, GO aspects, and the edges between them that the source data provide. Mouse, worm and rat also have promoters (EPD), gene expression (Bgee), protein interactions and coexpression (STRING, Reactome, COXPRESdb), TF–target links (TFLink), and orthology and disease associations (Alliance of Genome Resources, Disease Ontology); mouse and worm also have anatomy ontologies, and mouse has developmental stages and cell types. Variants, enhancers and most other regulatory sources are configured only for human and fly. Each species' exact coverage is in `config/<species>/<species>_adapters_config.yaml`.
 
 ---
 
@@ -40,7 +40,7 @@ Source: [`config/species_config.yaml`](https://github.com/rejuve-bio/biocypher-k
 | Neo4j (direct) | `Neo4jWriter` | Live writes via the Neo4j Bolt driver — class only, not selectable via `--writer-type` |
 | Prolog | `PrologWriter` | Logic reasoning systems |
 | Apache Parquet | `ParquetWriter` | Analytics and data science workflows |
-| KGX JSON | `KGXWriter` | Knowledge Graph Exchange standard |
+| KGX-style CSV | `KGXWriter` | CSV with Knowledge Graph Exchange (Biolink) columns, plus Cypher load scripts |
 | NetworkX | `NetworkXWriter` | In-memory graph analysis with Python |
 
 Writer classes are in [`biocypher_metta/`](https://github.com/rejuve-bio/biocypher-kg/tree/main/biocypher_metta/) — see [writers.md](../knowledge-graph/writers.md) for details.
@@ -187,19 +187,17 @@ The `Makefile` wraps both modes with interactive prompts — `make run` is the r
 
 ### Neo4j
 
-Production graph database. Deployed via Docker Compose at [`docker/docker-compose.neo4j.yml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/docker/docker-compose.neo4j.yml). Configured via [`docker/neo4j.env.example`](https://github.com/rejuve-bio/biocypher-kg/blob/main/docker/neo4j.env.example) (copy to `docker/neo4j.env`). Default ports: HTTP `7674`, Bolt `7887`.
+Graph database for the `neo4j` writer's output. Deployed via Docker Compose at [`docker/docker-compose.neo4j.yml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/docker/docker-compose.neo4j.yml), configured via `docker/neo4j.env`. Default ports: HTTP `7674`, Bolt `7887`.
 
-Loading is handled by [`kg-service/neo4j_loader.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/kg-service/neo4j_loader.py) (`Neo4jLoader` class), which supports incremental updates with surgical deletion of changed datasets.
+Two loaders: [`scripts/neo4j_loader.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/scripts/neo4j_loader.py) (`make neo4j-load-direct`, loads everything) and [`kg-service/neo4j_loader.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/kg-service/neo4j_loader.py) (`make neo4j-load`, versioned, with surgical deletion of changed datasets). See [Deployment Guide § Neo4j](../operations/deployment.md#neo4j).
 
 ### MORK server
 
-Rust-based OpenCog Hyperon MeTTa query engine. Deployed via [`biocypher-mork/docker-compose.yml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/biocypher-mork/docker-compose.yml). Exposes port **8027** by default.
-
-> **Note:** The kg-service `Settings` model in [`kg-service/backend/core/config.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/kg-service/backend/core/config.py) defaults `MORK_URL` to `http://localhost:8432`, which does not match the MORK container's port 8027. You must explicitly set `MORK_URL=http://localhost:8027` when running both services together. See [deployment.md](../operations/deployment.md).
+Rust MeTTa graph server for the `metta` writer's output. Deployed via [`biocypher-mork/docker-compose.yml`](https://github.com/rejuve-bio/biocypher-kg/blob/main/biocypher-mork/docker-compose.yml). Exposes port **8027** by default; kg-service must be given `MORK_URL=http://localhost:8027` (its default is `8432`). See [Deployment Guide § MORK](../operations/deployment.md#mork).
 
 ### kg-service
 
-FastAPI application ([`kg-service/backend/api/main.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/kg-service/backend/api/main.py)) exposing REST endpoints for graph metadata, version history, and summary statistics. A background scheduler refreshes `graph_info.json` every 72 hours. See [endpoints.md](../api/endpoints.md).
+FastAPI application ([`kg-service/backend/api/main.py`](https://github.com/rejuve-bio/biocypher-kg/blob/main/kg-service/backend/api/main.py)) exposing REST endpoints for graph metadata, version history, and summary statistics. A background scheduler refreshes `graph_info.json` every 72 hours. It does not start on `main` yet; see [Deployment Guide § kg-service](../operations/deployment.md#kg-service) and [endpoints.md](../api/endpoints.md).
 
 ---
 
@@ -214,4 +212,4 @@ FastAPI application ([`kg-service/backend/api/main.py`](https://github.com/rejuv
 | Node and edge type reference | [data-model.md](../knowledge-graph/data-model.md) |
 | Data source catalogue | [adapter-catalog.md](../knowledge-graph/adapter-catalog.md) |
 | REST API reference | [endpoints.md](../api/endpoints.md) |
-| Docker deployment | [deployment.md](../operations/deployment.md) |
+| Deploying Neo4j, MORK, kg-service and external dependencies | [deployment.md](../operations/deployment.md) |

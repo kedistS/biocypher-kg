@@ -84,6 +84,16 @@ class AdapterAnalyzer:
             values.update(cls._extract_string_values(node.orelse))
         return values
 
+    def get_coordinates(self) -> Optional[Dict[str, Any]]:
+        """Return the adapter class's COORDINATES constant (a literal dict), or None."""
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if (isinstance(item, ast.Assign)
+                            and any(isinstance(t, ast.Name) and t.id == 'COORDINATES' for t in item.targets)):
+                        return ast.literal_eval(item.value)
+        return None
+
     def _extract_class_attributes(self) -> Dict[str, Any]:
         class_attrs = {}
         for node in ast.walk(self.tree):
@@ -91,7 +101,8 @@ class AdapterAnalyzer:
                 for item in node.body:
                     if isinstance(item, ast.Assign):
                         for target in item.targets:
-                            if isinstance(target, ast.Name):
+                            # COORDINATES is provenance metadata, not a label map.
+                            if isinstance(target, ast.Name) and target.id != 'COORDINATES':
                                 if isinstance(item.value, ast.Dict):
                                     dict_value = {}
                                     for key, value in zip(item.value.keys, item.value.values):
@@ -237,7 +248,12 @@ class AdapterAnalyzer:
                                                     if isinstance(value, ast.Constant):
                                                         url_parts.append(str(value.value))
                                                 if url_parts:
-                                                    metadata[target.attr] = ''.join(url_parts)
+                                                    value = ''.join(url_parts)
+                                                    if target.attr == 'source':
+                                                        # f"EVA Release 9 – {name}" -> "EVA Release 9":
+                                                        # drop what the unreadable parts leave dangling.
+                                                        value = value.strip(' -–:,|')
+                                                    metadata[target.attr] = value
                                             elif isinstance(stmt.value, ast.Subscript):
                                                 if isinstance(stmt.value.value, ast.Attribute):
                                                     dict_name = stmt.value.value.attr
@@ -440,6 +456,14 @@ class SchemaGenerator:
             'adapter_config': 'config/dmel/dmel_adapters_config.yaml',
             'output_dir': 'data_source_schemas/dmel',
         },
+        **{
+            species: {
+                'schema_config': f'config/{species}/{species}_schema_config.yaml',
+                'adapter_config': f'config/{species}/{species}_adapters_config.yaml',
+                'output_dir': f'data_source_schemas/{species}',
+            }
+            for species in ('mmu', 'cel', 'rno')
+        },
     }
     SOURCE_FILENAME_ALIASES = {
         'HOCOMOCOv11': 'HOCOMOCO',
@@ -455,10 +479,15 @@ class SchemaGenerator:
     def load_schema_config(schema_config_path: str, include_primer: bool = False) -> Dict:
         schema_config = {}
         if include_primer:
-            # config/<species>/<species>_schema_config.yaml -> config/primer_schema_config.yaml,
-            # resolved relative to schema_config_path (not the process cwd), so this works
-            # regardless of which repo checkout or working directory the caller runs from.
-            primer_path = Path(schema_config_path).resolve().parent.parent / 'primer_schema_config.yaml'
+            # Resolved relative to this module's own file location (not schema_config_path
+            # and not the process cwd), so this works regardless of which repo checkout or
+            # working directory the caller runs from. schema_config_path's own depth isn't a
+            # reliable anchor: create_knowledge_graph.py's --species mode always passes an
+            # already-primer-merged temp file sitting directly under config/ (one level deep),
+            # not the two-level-deep config/<species>/<species>_schema_config.yaml this used to
+            # assume via `.resolve().parent.parent` -- that previously resolved to the repo root
+            # instead of config/, raising FileNotFoundError for primer_schema_config.yaml.
+            primer_path = Path(__file__).resolve().parent.parent / 'config' / 'primer_schema_config.yaml'
             with open(primer_path) as f:
                 primer_config = load_yaml_with_includes(f) or {}
             schema_config.update(primer_config)
@@ -546,6 +575,49 @@ class SchemaGenerator:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.adapter_cache = {}
 
+    @classmethod
+    def for_analysis(cls, adapters_dir, schema_config: Optional[Dict] = None) -> "SchemaGenerator":
+        """A generator that only reads adapters, without an output folder: which source
+        each declares (declared_source) and, given the merged schema config, which
+        schema types each writes (adapter_types)."""
+        gen = cls.__new__(cls)
+        gen.adapters_dir = Path(adapters_dir)
+        gen.adapter_cache = {}
+        gen.schema_config = schema_config or {}
+        return gen
+
+    def adapter_types(self, adapter_name: str, adapter_cfg: Dict) -> List[Dict]:
+        """[{"name", "kind"}]: the schema types (keys of the schema config, and of the
+        source's schema file) one adapter config entry writes, as generate_schema
+        resolves them."""
+        module = (adapter_cfg.get('adapter') or {}).get('module')
+        data = self.analyze_adapter_file(self.get_adapter_file_from_module(module)) if module else None
+        if not data:
+            return []
+        out, seen = [], set()
+        for label in self.get_labels_for_adapter_config(adapter_name, adapter_cfg, data):
+            for info in self.get_schema_type_infos(label):
+                kind = 'edge' if info['config'].get('represented_as') == 'edge' else 'node'
+                if adapter_cfg.get(kind + 's', False) and info['name'] not in seen:
+                    seen.add(info['name'])
+                    out.append({'name': info['name'], 'kind': kind})
+        return out
+
+    @classmethod
+    def source_filename(cls, source_name: str) -> str:
+        """The file a data source's schema is written to (e.g. "GTEx.yaml")."""
+        name = cls.SOURCE_FILENAME_ALIASES.get(source_name, source_name)
+        return name.replace(' ', '_').replace('-', '_').replace('/', '_') + '.yaml'
+
+    def declared_source(self, module: str) -> Optional[tuple]:
+        """(source name, source url) an adapter module declares in its code: the
+        data source whose schema file it goes into. None if the file can't be read."""
+        data = self.analyze_adapter_file(self.get_adapter_file_from_module(module))
+        if not data:
+            return None
+        name = self.SOURCE_NAME_ALIASES.get(data['source_name'], data['source_name'])
+        return name, data['source_url']
+
     def get_adapter_file_from_module(self, module: str) -> str:
         """Resolve a configured adapter module to a path relative to adapters_dir."""
         adapter_prefix = 'biocypher_metta.adapters.'
@@ -587,25 +659,33 @@ class SchemaGenerator:
 
         candidates = []
         seen_candidates = set()
+        # Candidates that are really labels (the adapter's label settings and the
+        # labels its code writes). Only these may stand for '{label}_<suffix>' labels
+        # below: any other arg value would match by accident (the GO adapters'
+        # ontology: 'go' matched every 'go_*' edge label).
+        label_candidates = set()
 
-        def add_candidate(value):
-            if isinstance(value, str) and value not in seen_candidates:
-                candidates.append(value)
-                seen_candidates.add(value)
+        def add_candidate(value, is_label=False):
+            if isinstance(value, str):
+                if is_label:
+                    label_candidates.add(value)
+                if value not in seen_candidates:
+                    candidates.append(value)
+                    seen_candidates.add(value)
 
-        add_candidate(adapter_args.get('label'))
+        add_candidate(adapter_args.get('label'), is_label=True)
 
         metadata_label = adapter_data['metadata'].get('label')
         if metadata_label:
-            add_candidate(metadata_label)
+            add_candidate(metadata_label, is_label=True)
 
-        for value in adapter_args.values():
-            add_candidate(value)
+        for key, value in adapter_args.items():
+            add_candidate(value, is_label='label' in str(key))
 
         for value in sorted(analyzer.get_class_dict_string_values()):
             add_candidate(value)
         for value in sorted(analyzer.get_label_literals()):
-            add_candidate(value)
+            add_candidate(value, is_label=True)
 
         feature_labels = [
             feature_config.get('label')
@@ -619,10 +699,10 @@ class SchemaGenerator:
 
         if writes_nodes:
             for value in sorted(analyzer.get_yield_string_labels('get_nodes', 1)):
-                add_candidate(value)
+                add_candidate(value, is_label=True)
         if writes_edges:
             for value in sorted(analyzer.get_yield_string_labels('get_edges', 2)):
-                add_candidate(value)
+                add_candidate(value, is_label=True)
 
         add_candidate(adapter_name)
 
@@ -647,6 +727,8 @@ class SchemaGenerator:
             # (e.g. one adapter emitting 'chromatin_state_anatomy', 'chromatin_state_tissue', ...
             # depending on data determined at runtime). Match those against the configured
             # base label by prefix, since a static analyzer can't resolve the runtime suffix.
+            if candidate not in label_candidates:
+                continue
             for represented_as, enabled in (('node', writes_nodes), ('edge', writes_edges)):
                 if not enabled:
                     continue
@@ -974,10 +1056,7 @@ class SchemaGenerator:
             if not adapter_data:
                 continue
 
-            source_name = self.SOURCE_NAME_ALIASES.get(
-                adapter_data['source_name'],
-                adapter_data['source_name'],
-            )
+            source_name, _ = self.declared_source(module)
 
             # Filter by source name if specified
             if filter_sources and source_name not in filter_sources:
@@ -1001,14 +1080,41 @@ class SchemaGenerator:
         print(f"\n✓ Schema generation complete! Output directory: {self.output_dir}")
         print(f"  Generated {len(by_source)} schema files")
 
+    POSITION_PROPERTIES = {'start', 'end', 'pos', 'overlap_start', 'overlap_end'}
+    # Written once per schema file (top level) when any type has a 'coordinates' block.
+    KG_COORDINATE_CONVENTION = '1-based closed'
+
+    @classmethod
+    def resolve_coordinates(cls, coordinates: Optional[Dict[str, Any]], adapter_args: Dict[str, Any],
+                            properties: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Build the 'coordinates' entry for a node/relationship type.
+
+        Returned only when the type has position properties. A taxon-keyed
+        source_assembly is resolved with the config's taxon_id (and dropped when
+        that taxon has no declared assembly).
+        """
+        if not coordinates or not properties or not (cls.POSITION_PROPERTIES & set(properties)):
+            return None
+        entry = {}
+        for key, value in coordinates.items():
+            if key == 'source_assembly' and isinstance(value, dict):
+                taxon_id = adapter_args.get('taxon_id')
+                try:
+                    taxon_id = int(taxon_id)
+                except (TypeError, ValueError):
+                    pass
+                value = value.get(taxon_id)
+                if value is None:
+                    continue
+            entry[key] = value
+        return entry
+
     def generate_schema(self, source_name: str, adapters: List[Dict]):
         source_urls = [a['adapter_data']['source_url'] for a in adapters if a['adapter_data']['source_url']]
         website = self.extract_base_url(source_urls[0]) if source_urls else ''
 
         # Check if output file already exists
-        filename_source = self.SOURCE_FILENAME_ALIASES.get(source_name, source_name)
-        output_filename = filename_source.replace(' ', '_').replace('-', '_').replace('/', '_') + '.yaml'
-        output_path = self.output_dir / output_filename
+        output_path = self.output_dir / self.source_filename(source_name)
 
         # Load existing schema if it exists
         if output_path.exists():
@@ -1104,6 +1210,10 @@ class SchemaGenerator:
                             if 'properties' not in nodes[type_name]:
                                 nodes[type_name]['properties'] = {}
                             nodes[type_name]['properties'].update(valid_props)
+                        coordinates = self.resolve_coordinates(
+                            analyzer.get_coordinates(), adapter_args, nodes[type_name].get('properties'))
+                        if coordinates:
+                            nodes[type_name]['coordinates'] = coordinates
 
                     # Process edges
                     elif writes_edges and is_edge:
@@ -1142,6 +1252,21 @@ class SchemaGenerator:
                             if 'properties' not in relationships[type_name]:
                                 relationships[type_name]['properties'] = {}
                             relationships[type_name]['properties'].update(valid_props)
+                        coordinates = self.resolve_coordinates(
+                            analyzer.get_coordinates(), adapter_args, relationships[type_name].get('properties'))
+                        if coordinates:
+                            relationships[type_name]['coordinates'] = coordinates
+
+        # The KG convention is the same for every type, so it is stated once per file.
+        has_coordinates = False
+        for entry in list(nodes.values()) + list(relationships.values()):
+            coordinates = entry.get('coordinates') if isinstance(entry, dict) else None
+            if coordinates:
+                coordinates.pop('kg_convention', None)  # per-type form used by older files
+                has_coordinates = True
+        schema.pop('kg_coordinate_convention', None)
+        if has_coordinates:
+            schema['kg_coordinate_convention'] = self.KG_COORDINATE_CONVENTION
 
         if nodes:
             schema['nodes'] = nodes
@@ -1152,7 +1277,7 @@ class SchemaGenerator:
             with open(output_path, 'w') as f:
                 yaml.dump(schema, f, Dumper=FlowStyleListDumper, default_flow_style=False, sort_keys=False, allow_unicode=True)
 
-            print(f"  ✓ Generated: {output_filename}")
+            print(f"  ✓ Generated: {output_path.name}")
             print(f"    - Nodes: {len(nodes)}, Relationships: {len(relationships)}")
         else:
             print(f"  Warning: No nodes or relationships found for {source_name}")

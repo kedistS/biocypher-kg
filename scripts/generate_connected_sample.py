@@ -198,9 +198,9 @@ def local_files_index(species):
 # (species, name) -> fallback directory to search when the primary glob comes up
 # empty under input_dir. "INPUT_ROOT" means "input_dir itself, no subfolder"
 # (rno's uniprot_sprot_rodents.dat.gz currently sits loose at the input root
-# instead of inside uniprot/). config/dmel/dmel_data_source_config.yaml's
-# flybase `move_to` relocates fbal_to_fbgn out of <output_dir>/flybase/ and into
-# a fixed repo-relative path independent of --input-dir.
+# instead of inside uniprot/). Older downloads moved dmel's fbal_to_fbgn out of
+# <output_dir>/flybase/ into aux_files/dmel/; it now stays in flybase/, where the
+# adapters read it, and aux_files/dmel/ is only a fallback.
 AUX_FALLBACK_ROOTS = {
     ("dmel", "fbal_to_fbgn"): Path("aux_files/dmel"),
     ("rno", "uniprot_dat"): "INPUT_ROOT",
@@ -267,7 +267,7 @@ def _file_present(input_dir, species, name):
         return False
 
 
-_DOWNLOAD_KEYS = ("url", "directories", "zip_extract", "bucket", "bed_url", "ep_base_url")
+_DOWNLOAD_KEYS = ("url", "directories", "zip_extract", "bucket", "bed_url", "ep_base_url", "tissue_bed_url")
 
 
 def _is_download_managed(species, source_id):
@@ -1668,8 +1668,8 @@ def filter_hocomoco(annotation_path, annotation_output_path, pwm_input_dir, pwm_
 
 
 def filter_dbsuper(dbsuper_path, dbsuper_output_path, gene_ids, hgnc_processor):
-    """dbSUPER_SuperEnhancers_hg19.tsv.gz: col4 = gene_symbol (HGNC symbol);
-    hg19->hg38 liftover is handled inside the adapter itself, not here."""
+    """dbSUPER_SuperEnhancers_hg38.tsv.gz: col4 = gene_symbol (HGNC symbol);
+    already lifted hg19->hg38 by the downloader (liftover: block in the data source config)."""
     def keep_fn(parts):
         if len(parts) < 6:
             return False
@@ -1763,51 +1763,77 @@ def collect_column_values(path, col, min_cols=None, split_on=None, delimiter="\t
     return values
 
 
-def filter_enhancer_atlas(hs_bed_path, hs_bed_output_path, enhancer_gene_input_dir, enhancer_gene_output_dir, gene_ids):
-    """enhancer_atlas has no gene column in its node file (hs.bed.gz) — the
-    gene link only exists in the per-tissue enhancer_gene/<tissue>_EP.txt
-    files, each line shaped "chr:start-end_ENSGxxxxx$SYMBOL$chr$tss$strand\\tscore".
-    Filter every tissue file by gene membership, collect the referenced
-    (chr, start+1, end) regions (matching EnhancerAtlasAdapter's own +1
-    0-based-to-1-based offset), then filter hs.bed.gz down to just those
-    regions so every enhancer node kept has a real edge.
+def filter_enhancer_atlas(input_ea_dir, output_ea_dir, gene_ids, rows_per_tissue_without_ep=50):
+    """Filter the lifted EnhancerAtlas folder (written by scripts/lift_enhancer_atlas.py)
+    to the gene set.
+
+    Layout, under <input_dir>/enhancer_atlas/ (the raw download in non_lifted/ is not read):
+      enhancer_gene/<tissue>_EP.txt  "chr:start-end_GENEID$SYMBOL$chr$tss[$strand]<TAB>score", start 0-based
+      bed/<tissue>.bed               chr start end signal orig_chr orig_start orig_end, start 0-based
+      ep_only_nodes.bed              chr start end source orig_chr orig_start orig_end
+    EP lines are kept when their gene is in the set. A BED line is kept when its
+    interval is referenced by a kept EP line of the same tissue (EP and BED file names
+    are matched ignoring case, as the adapter does), so every enhancer_gene edge has
+    its node and the kept nodes also give active_in edges. Tissues without an EP file
+    (e.g. the fly embryo windows, the only developmental_stage targets) keep their first
+    rows_per_tissue_without_ep BED lines, so every active_in edge type is in the sample.
+    ep_only_nodes.bed keeps the referenced intervals; it is optional (the adapter reads it
+    only when tissue_in_id is false, and it is empty for fly), so when the input has none an
+    empty one is written. bed/ and enhancer_gene/ are what the adapter reads: both must
+    hold files. Returns (bed_rows, ep_rows).
     """
-    referenced_regions = set()
-    enhancer_gene_output_dir.mkdir(parents=True, exist_ok=True)
+    ep_in, ep_out = input_ea_dir / "enhancer_gene", output_ea_dir / "enhancer_gene"
+    bed_in, bed_out = input_ea_dir / "bed", output_ea_dir / "bed"
+    for folder, pattern in ((bed_in, "*.bed"), (ep_in, "*_EP.txt")):
+        if not any(folder.glob(pattern)):
+            raise FileNotFoundError(f"No {pattern} files in {folder}: the lifted EnhancerAtlas folder is incomplete "
+                                    "(see scripts/lift_enhancer_atlas.py)")
+    ep_out.mkdir(parents=True, exist_ok=True)
+    bed_out.mkdir(parents=True, exist_ok=True)
+
+    referenced = defaultdict(set)   # lower-cased tissue -> {(chr, start0, end)}
+    all_referenced = set()
     kept_edge_rows = 0
-    for tissue_file in sorted(enhancer_gene_input_dir.iterdir()):
-        if not tissue_file.is_file():
-            continue
-        out_path = enhancer_gene_output_dir / tissue_file.name
-        with open(tissue_file, "r") as fin, open(out_path, "w") as fout:
+    for tissue_file in sorted(ep_in.glob("*_EP.txt")):
+        tissue = tissue_file.name[: -len("_EP.txt")].lower()
+        with open(tissue_file, newline="") as fin, open(ep_out / tissue_file.name, "w", newline="") as fout:
             for line in fin:
-                info = line.strip().split("\t")
-                if not info or "_" not in info[0]:
+                key = line.split("\t", 1)[0]
+                if "_" not in key or ":" not in key:
                     continue
-                enhancer_info, gene_part = info[0].split("_", 1)
-                gene = gene_part.split("$")[0]
-                if gene not in gene_ids:
+                enhancer_info, gene_part = key.split("_", 1)
+                if gene_part.split("$", 1)[0] not in gene_ids:
                     continue
-                chrom, coords = enhancer_info.split(":")
+                chrom, coords = enhancer_info.rsplit(":", 1)
                 start, end = coords.split("-")
-                referenced_regions.add((chrom, int(start) + 1, int(end)))
+                interval = (chrom, int(start), int(end))
+                referenced[tissue].add(interval)
+                all_referenced.add(interval)
                 fout.write(line)
                 kept_edge_rows += 1
 
+    ep_tissues = {f.name[: -len("_EP.txt")].lower() for f in ep_in.glob("*_EP.txt")}
     kept_nodes = 0
-    hs_bed_output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open_maybe_gzip(hs_bed_path) as fin, open_maybe_gzip(hs_bed_output_path, "wt") as fout:
-        for line in fin:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 3:
-                continue
-            try:
-                start, end = int(parts[1]) + 1, int(parts[2])
-            except ValueError:
-                continue
-            if (parts[0], start, end) in referenced_regions:
-                fout.write(line)
-                kept_nodes += 1
+    for bed_file in sorted(bed_in.glob("*.bed")):
+        tissue = bed_file.stem.lower()
+        with open(bed_file) as fin:
+            if tissue in ep_tissues:
+                wanted = referenced.get(tissue, set())
+                rows = [l for l in fin if (lambda p: len(p) >= 3 and (p[0], int(p[1]), int(p[2])) in wanted)(l.split("\t", 3))]
+            else:
+                rows = [l for _, l in zip(range(rows_per_tissue_without_ep), fin)]
+        if rows:
+            (bed_out / bed_file.name).write_text("".join(rows))
+            kept_nodes += len(rows)
+
+    ep_only_in = input_ea_dir / "ep_only_nodes.bed"
+    with open(output_ea_dir / "ep_only_nodes.bed", "w") as fout:
+        if ep_only_in.exists():
+            with open(ep_only_in) as fin:
+                for line in fin:
+                    parts = line.split("\t", 3)
+                    if len(parts) >= 3 and (parts[0], int(parts[1]), int(parts[2])) in all_referenced:
+                        fout.write(line)
     return kept_nodes, kept_edge_rows
 
 
@@ -2059,6 +2085,44 @@ def filter_dbsnp_snps(vcf_path, vcf_output_path, rsid_set):
                 continue
             parts = line.rstrip("\n").split("\t")
             if len(parts) >= 3 and parts[2] in rsid_set:
+                fout.write(line)
+                kept += 1
+    return kept
+
+
+def filter_eva_snps(vcf_path, vcf_output_path, gtf_output_path):
+    """EVA VCF (dmel only for now): keep variant rows whose position falls
+    inside a gene body from the sample's own already-filtered GTF — same
+    position-overlap pattern as filter_rna_central, but simpler (chrom+pos
+    only, no interval). dmel's chromosome names (2L/2R/3L/3R/4/X/MT) already
+    match between the EVA VCF and the GTF with no 'chr' prefix, so this
+    doesn't need _load_gene_regions_from_filtered_gtf's gencode-style
+    normalization.
+    """
+    gene_regions = defaultdict(list)
+    with open_maybe_gzip(gtf_output_path) as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5 or parts[2] != "gene":
+                continue
+            gene_regions[parts[0]].append((int(parts[3]), int(parts[4])))
+
+    def overlaps_any_gene(chrom, pos):
+        return any(start <= pos <= end for start, end in gene_regions.get(chrom, ()))
+
+    kept = 0
+    vcf_output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open_maybe_gzip(vcf_path) as fin, open_maybe_gzip(vcf_output_path, "wt") as fout:
+        for line in fin:
+            if line.startswith("#"):
+                fout.write(line)
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 8 or not parts[1].isdigit():
+                continue
+            if overlaps_any_gene(parts[0], int(parts[1])):
                 fout.write(line)
                 kept += 1
     return kept
@@ -2329,6 +2393,9 @@ def _generate_dmel_extension(species, input_dir, output_dir, id_sets, record, sr
     n = filter_afca(src("afca_annotation"), dst("afca_annotation"), dst("fbgn_fbtr_fbpp_expanded"), id_sets["gene"])
     record("afca_annotation", n, empty_ok_reason="no afca rows whose gene symbol resolves into genes in set")
 
+    n = filter_eva_snps(src("eva_vcf"), dst("eva_vcf"), dst("gtf"))
+    record("eva_snp", n, empty_ok_reason="no EVA variant rows overlap the closure's gene bodies")
+
 
 def _generate_phase2_shared(species, input_dir, output_dir, cfg, id_sets, record, src, dst):
     """Phase 2 "round 1" sources that apply the same way across every
@@ -2462,6 +2529,15 @@ def _generate_phase2_shared(species, input_dir, output_dir, cfg, id_sets, record
     record("rna_central_bed", bed_kept, empty_ok_reason="no ncRNA overlapping genes in set")
     record("rna_central_rfam", rfam_kept, empty_ok_reason="no GO annotations for the retained ncRNAs")
 
+    # --- enhancer_atlas (hsa, dmel): lifted folder, see scripts/lift_enhancer_atlas.py ---
+    # The folder is found by its summary.txt (written only by the lift); the summary itself is
+    # not copied to the sample, its counts describe the full data.
+    if "enhancer_atlas_lifted" in local_files_index(species):
+        ea_in = src("enhancer_atlas_lifted").parent
+        n_nodes, n_edges = filter_enhancer_atlas(ea_in, dst("enhancer_atlas_lifted"), id_sets["gene"])
+        record("enhancer_atlas_lifted", n_nodes, empty_ok_reason="no EnhancerAtlas regions referencing genes in set")
+        logger.info("  [enhancer_atlas] %d BED rows, %d enhancer-gene rows kept", n_nodes, n_edges)
+
 
 def _generate_hsa_phase2_extension(species, input_dir, output_dir, id_sets, record, src, dst):
     """hsa-only Phase 2/3 additions: GWAS (direct gene-ID edges), HPO's two
@@ -2553,14 +2629,6 @@ def _generate_hsa_phase2_extension(species, input_dir, output_dir, id_sets, reco
     all_snp_rsids = gwas_rsids | gtex_rsids | dbsnp_cache_rsids
     n = filter_dbsnp_snps(src("dbsnp_common_vcf"), dst("dbsnp_common_vcf"), all_snp_rsids)
     record("dbsnp_common_vcf", n, empty_ok_reason="no dbSNP rows for rsids referenced by genes in set")
-
-    n_nodes, n_edges = filter_enhancer_atlas(
-        src("enhancer_atlas_bed"), dst("enhancer_atlas_bed"),
-        input_dir / "enhancer_atlas" / "enhancer_gene", output_dir / "enhancer_atlas" / "enhancer_gene",
-        id_sets["gene"],
-    )
-    record("enhancer_atlas_bed", n_nodes, empty_ok_reason="no EnhancerAtlas regions referencing genes in set")
-    logger.info("  [enhancer_atlas] %d enhancer-gene edge rows kept across tissue files", n_edges)
 
     n = filter_ccre_closest_genes(src("ccre_closest_genes_all"), dst("ccre_closest_genes_all"), id_sets["gene"])
     record("ccre_closest_genes_all", n, empty_ok_reason="no cCRE closest-gene rows (All) for genes in set")

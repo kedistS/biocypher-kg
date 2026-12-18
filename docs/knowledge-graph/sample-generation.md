@@ -260,6 +260,16 @@ outside `input_dir` (`fbal_to_fbgn` → `aux_files/dmel/`). `download_data.py`
 now calls `generate_connected_sample.py` automatically after a complete
 download (not on a partial `--source`), saving to `samples/<species>/`.
 
+### FlyBase regulatory sample
+
+The dmel generator keeps up to three records per regulatory feature type from
+the FlyBase GFF3, counting enhancers separately from other regulatory regions.
+For enhancer and TF binding site records, every gene linked by the adapter must
+have a gene row in the filtered GTF. The dmel anchors include `bic` as an
+enhancer target and `jumu` as a bound transcription factor so that both edge
+types are represented. The original 180-gene sample included `bic` but none
+of the bound transcription factors in r6.69.
+
 ## Generalization to the other 4 species (2026-07-20, in progress)
 
 Structural finding: the core (gencode gene/transcript/exon, uniprot, STRING
@@ -415,7 +425,7 @@ Summary — full detail is in the assistant's project memory; here is only
 what stays permanently useful for the algorithm/methodology.
 
 - **Phase 4** (hsa): large batch of new hsa-only sources — GTEx, HOCOMOCO,
-  dbSuper, Peregrine, dbsnp_snps, CADD, RefSeq closest-gene, TopLD (×4
+  dbSUPER, Peregrine, dbsnp_snps, CADD, RefSeq closest-gene, TopLD (×4
   populations), EnhancerAtlas, cCRE, Catlas (directory-based, multi-file
   sampling — cCRE master TSV + per-cell-type ABC score files + cell
   ontology), motif_diff. Two **scope** bugs (not adapter bugs) found only
